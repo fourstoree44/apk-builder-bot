@@ -7,68 +7,119 @@ on:
       job_id:
         description: "ID job dari bot"
         required: true
-      zip_path:
-        description: "Path zip di repo ini"
+      kind:
+        description: "file | url | git"
+        required: false
+        default: "file"
+      source:
+        description: "Path file di repo / URL / URL git"
         required: false
         default: ""
-      repo_url:
-        description: "URL repo GitHub (alternatif zip)"
+      build_type:
+        description: "debug | release | aab"
+        required: false
+        default: "debug"
+      jdk:
+        description: "auto | 17 | 21"
+        required: false
+        default: "auto"
+      task:
+        description: "Gradle task custom (opsional)"
         required: false
         default: ""
+      subdir:
+        description: "Subfolder project (opsional)"
+        required: false
+        default: ""
+      branch:
+        description: "Branch (khusus git)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
+    env:
+      JOB_ID: ${{ inputs.job_id }}
+      KIND: ${{ inputs.kind }}
+      SOURCE: ${{ inputs.source }}
+      BUILD_TYPE: ${{ inputs.build_type }}
+      JDK: ${{ inputs.jdk }}
+      TASK: ${{ inputs.task }}
+      SUBDIR: ${{ inputs.subdir }}
+      BRANCH: ${{ inputs.branch }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Ambil source
-        env:
-          ZIP_PATH: ${{ inputs.zip_path }}
-          REPO_URL: ${{ inputs.repo_url }}
-        run: |
-          mkdir -p /tmp/src
-          if [ -n "$ZIP_PATH" ]; then
-            unzip -q "$ZIP_PATH" -d /tmp/src
-          elif [ -n "$REPO_URL" ]; then
-            git clone --depth 1 "$REPO_URL" /tmp/src
-          else
-            echo "Tidak ada source"; exit 1
-          fi
+        run: bash scripts/fetch.sh
 
-      - name: Build debug APK
-        run: |
-          WRAPPER=$(find /tmp/src -name gradlew -not -path "*/node_modules/*" | head -1)
-          if [ -n "$WRAPPER" ]; then
-            ROOT=$(dirname "$WRAPPER")
-            cd "$ROOT"
-            chmod +x gradlew
-            ./gradlew assembleDebug --no-daemon --stacktrace
-          else
-            SETTINGS=$(find /tmp/src \( -name settings.gradle -o -name settings.gradle.kts \) | head -1)
-            [ -z "$SETTINGS" ] && { echo "Bukan project Gradle"; exit 1; }
-            cd "$(dirname "$SETTINGS")"
-            gradle assembleDebug --no-daemon --stacktrace
-          fi
-          echo "ROOT=$(pwd)" >> "$GITHUB_ENV"
+      - name: Deteksi project
+        id: detect
+        run: python3 scripts/detect.py /tmp/src
 
-      - name: Kumpulin APK
-        run: |
-          mkdir -p /tmp/out
-          find "$ROOT" -path "*build/outputs/apk*" -name "*.apk" -exec cp {} /tmp/out/ \;
-          ls -la /tmp/out
-
-      - uses: actions/upload-artifact@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
-          name: apk-${{ inputs.job_id }}
-          path: /tmp/out/*.apk
+          distribution: temurin
+          java-version: ${{ steps.detect.outputs.jdk }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install platform SDK
+        run: bash scripts/sdk.sh
+
+      - name: Setup Flutter
+        if: steps.detect.outputs.kind == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: false
+
+      - name: Setup Node
+        if: steps.detect.outputs.kind == 'node'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Gradle
+        if: steps.detect.outputs.kind != 'flutter'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+
+      - name: Atur memori Gradle
+        run: |
+          mkdir -p ~/.gradle
+          cat >> ~/.gradle/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8
+          kotlin.daemon.jvmargs=-Xmx2g
+          org.gradle.workers.max=2
+          org.gradle.parallel=true
+          EOF
+
+      - name: Build
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.HOISLY_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.HOISLY_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.HOISLY_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.HOISLY_KEY_PASSWORD }}
+        run: bash scripts/build.sh
+
+      - name: Upload hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-${{ inputs.job_id }}
+          path: |
+            /tmp/out/*.apk
+            /tmp/out/*.aab
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
